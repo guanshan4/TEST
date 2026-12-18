@@ -2,7 +2,6 @@ import argparse
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -11,13 +10,10 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
-import pandas_market_calendars as calendars
 import requests
 from requests_oauthlib import OAuth1
 
 JST = ZoneInfo("Asia/Tokyo")
-NEW_YORK = ZoneInfo("America/New_York")
-SYMBOLS = ("SPY", "QQQ", "DIA")
 STATE = Path(".market-post-state.json")
 CNBC_SEARCH = {
     "q": 'site:cnbc.com (stocks OR "stock market" OR "Wall Street" OR "S&P 500" OR "Federal Reserve") when:3d',
@@ -41,56 +37,9 @@ OTHER_ASSETS = re.compile(r"^(?:gold|silver|copper|oil|crude|bitcoin|crypto|ethe
 EQUITIES = re.compile(r"\b(?:stocks?|shares?|equities|s&p\s*500|nasdaq|dow jones)\b", re.I)
 
 
-def market_dates(now):
-    day = now.astimezone(JST).date() - dt.timedelta(days=1)
-    calendar = calendars.get_calendar("NYSE")
-    schedule = calendar.schedule(day - dt.timedelta(days=16), day + dt.timedelta(days=16))
-    dated = schedule[schedule.index.date <= day]
-    if dated.iloc[-1]["market_close"].to_pydatetime() + dt.timedelta(minutes=20) > now:
-        raise RuntimeError("対象日の引けから20分後に実行してください")
-    completed = dated
-    previous, latest = (session.date() for session in completed.index[-2:])
-    future = schedule[schedule.index.date > day]
-    return day, previous, latest, future.index[0].date()
-
-
-def get_changes(previous, latest):
-    response = requests.get(
-        "https://data.alpaca.markets/v2/stocks/bars",
-        headers={
-            "APCA-API-KEY-ID": os.environ["ALPACA_API_KEY"],
-            "APCA-API-SECRET-KEY": os.environ["ALPACA_API_SECRET"],
-        },
-        params={
-            "symbols": ",".join(SYMBOLS),
-            "timeframe": "1Day",
-            "start": dt.datetime.combine(previous, dt.time(), NEW_YORK).isoformat(),
-            "end": dt.datetime.combine(latest, dt.time(16), NEW_YORK).isoformat(),
-            "feed": "sip",
-            "adjustment": "all",
-        },
-        timeout=20,
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"Alpaca API HTTP {response.status_code}")
-    bars = response.json()["bars"]
-    changes = {}
-    for symbol in SYMBOLS:
-        closes = {
-            dt.datetime.fromisoformat(bar["t"]).astimezone(NEW_YORK).date(): float(bar["c"])
-            for bar in bars.get(symbol, [])
-        }
-        prices = [closes.get(date) for date in (previous, latest)]
-        if any(price is None or not math.isfinite(price) or price <= 0 for price in prices):
-            raise RuntimeError(f"{symbol}の必要な終値が取得できませんでした")
-        before, after = prices
-        change = round((after / before - 1) * 100, 2)
-        changes[symbol] = change or 0.0
-    return changes
-
-
-def get_headlines(now, closed):
-    cutoff = now - dt.timedelta(hours=72 if closed else 36)
+def get_headlines(now):
+    cutoff = now - dt.timedelta(hours=72)
+    recent = now - dt.timedelta(hours=36)
     candidates = []
     for priority, (publisher, url, query, hosts) in enumerate(NEWS_FEEDS):
         try:
@@ -119,11 +68,13 @@ def get_headlines(now, closed):
                 continue
             for rank, (topic, pattern) in enumerate(TOPICS):
                 if re.search(pattern, title, re.I):
-                    candidates.append((priority, rank, -timestamp.timestamp(), topic, publisher, title, link))
+                    candidates.append(
+                        (timestamp < recent, priority, rank, -timestamp.timestamp(), topic, publisher, title, link)
+                    )
                     break
 
     selected = {}
-    for _, _, _, topic, publisher, title, link in sorted(candidates):
+    for _, _, _, _, topic, publisher, title, link in sorted(candidates):
         if topic not in selected:
             selected[topic] = (topic, publisher, title, link)
         if len(selected) == 2:
@@ -151,27 +102,16 @@ def shorten(value, budget):
     return prefix.rstrip() + "…"
 
 
-def render(now, day, latest, next_session, changes, headlines):
-    today = now.astimezone(JST).date()
-    heading = f"【米国株｜{today:%m/%d} JST】"
-    if day != latest:
-        heading += f" 休場・次回 米{next_session:%m/%d}"
-    returns = " ".join(f"{symbol} {change:+.2f}%" for symbol, change in changes.items())
-    closing = f"米{latest:%m/%d} ETF調整後騰落 {returns}（Alpaca）"
-    if not headlines:
-        return f"{heading}\n{closing}"
-
+def render(today, headlines):
+    heading = f"【米国株ニュース｜{today:%m/%d} JST】"
     labels = [f"{topic}｜{publisher} " for topic, publisher, _, _ in headlines]
-    weight = text_weight(heading) + text_weight(closing)
-    weight += sum(text_weight(label) + 23 + 2 for label in labels) + 1
+    weight = text_weight(heading) + sum(text_weight(label) + 23 + 2 for label in labels)
     title_budget = (280 - weight) // len(headlines)
-    if title_budget < 24 and len(headlines) > 1:
-        return render(now, day, latest, next_session, changes, headlines[:1])
     news = [
         f"{label}{shorten(title, title_budget)}\n{link}"
         for label, (_, _, title, link) in zip(labels, headlines)
     ]
-    return "\n".join([heading, *news, closing])
+    return "\n".join([heading, *news])
 
 
 def save_state(state, branch):
@@ -210,9 +150,11 @@ def main():
     args = parser.parse_args()
     now = dt.datetime.now(dt.timezone.utc)
     today = now.astimezone(JST).date()
-    day, previous, latest, next_session = market_dates(now)
-    headlines = get_headlines(now, closed=day != latest)
-    content = render(now, day, latest, next_session, get_changes(previous, latest), headlines)
+    headlines = get_headlines(now)
+    if not headlines:
+        print("対象となる米国株ニュースが見つかりませんでした")
+        return
+    content = render(today, headlines)
     if args.publish:
         publish(content, today.isoformat(), os.environ["MARKET_POST_BRANCH"])
     else:

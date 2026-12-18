@@ -1,3 +1,2 @@
-pandas-market-calendars>=5.1,<6
 requests>=2.32.4,<3
 requests-oauthlib>=2,<3
