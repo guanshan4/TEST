@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -14,6 +13,7 @@ import requests
 from requests_oauthlib import OAuth1
 
 JST = ZoneInfo("Asia/Tokyo")
+NEW_YORK = ZoneInfo("America/New_York")
 STATE = Path(".market-post-state.json")
 CNBC_SEARCH = {
     "q": 'site:cnbc.com (stocks OR "stock market" OR "Wall Street" OR "S&P 500" OR "Federal Reserve") when:3d',
@@ -22,26 +22,86 @@ CNBC_SEARCH = {
     "ceid": "US:en",
 }
 NEWS_FEEDS = (
-    ("CNBC", "https://news.google.com/rss/search", CNBC_SEARCH, {"news.google.com"}),
-    ("WSJ", "https://feeds.a.dj.com/rss/RSSMarketsMain.xml", None, {"wsj.com", "www.wsj.com"}),
+    ("CNBC", "https://news.google.com/rss/search", CNBC_SEARCH),
+    ("WSJ", "https://feeds.a.dj.com/rss/RSSMarketsMain.xml", None),
 )
-TOPICS = (
-    ("米株全体", r"\b(?:s&p\s*500|dow jones|nasdaq composite|stock market|wall street closes)\b"),
-    ("金利・FRB", r"\b(?:fomc|treasury yields?|rate cuts?|rate hikes?|interest rates?|(?:fed|federal reserve) (?:chair|minutes|meeting|decision|policy|officials))\b"),
-    ("米経済指標", r"\b(?:inflation|consumer prices|jobs report|payrolls|retail sales|gdp|pce|cpi)\b"),
-    ("企業決算", r"\b(?:earnings|quarterly results|revenue|profit outlook|guidance)\b"),
-    ("セクター・個別株", r"\b(?:stocks?|shares?|nasdaq|wall street|equities)\b"),
+MARKET_SUBJECTS = {
+    "s&p 500": "S&P 500",
+    "dow": "ダウ",
+    "dow jones": "ダウ",
+    "nasdaq": "ナスダック",
+    "nasdaq composite": "ナスダック総合",
+    "u.s. stocks": "米国株",
+    "us stocks": "米国株",
+    "wall street": "米国株",
+    "stocks": "米国株",
+}
+MARKET_MOVE = re.compile(
+    r"(?:(?P<index>\bs&p\s+500|\bdow(?: jones)?|\bnasdaq(?: composite)?|"
+    r"\bu\.?s\.? stocks|\bwall street)|(?:^|\bas\s+)(?P<broad>stocks))"
+    r"\s+(?:(?:close|end|finish|trade)(?:s|d)?\s+)?"
+    r"(?P<move>ris(?:e|es|ing)|rose|gain(?:s|ed)?|climb(?:s|ed)?|jump(?:s|ed)?|"
+    r"rall(?:y|ies|ied)|higher|recover(?:s|ed)?|rebound(?:s|ed)?|recoup(?:s|ed)?|"
+    r"fall(?:s|ing)?|fell|drop(?:s|ped)?|declin(?:e|es|ed)|slid(?:e|es)?|"
+    r"sink(?:s)?|sank|slump(?:s|ed)?|tumble(?:s|d)?|lower|"
+    r"flat|mixed|little changed|(?:little|largely) unchanged)\b(?!\s+short\b)",
+    re.I,
+)
+TREASURY_MOVE = re.compile(
+    r"\btreasury yields?\s+(?P<move>ris(?:e|es)|rose|climb(?:s|ed)?|"
+    r"edge(?:s|d)? higher|fall(?:s)?|fell|slip(?:s|ped)?|drop(?:s|ped)?|"
+    r"edge(?:s|d)? lower)\b",
+    re.I,
+)
+TOPIC_COMMENTS = (
+    (r"\b(?:fomc|federal reserve|fed|rate cuts?|rate hikes?|interest rates?)\b",
+     "次は、FRBの政策見通しと米金利に敏感なハイテク株の反応に注目です。"),
+    (r"\b(?:inflation|consumer prices|jobs report|payrolls|retail sales|gdp|pce|cpi)\b",
+     "次は、経済指標が米金利の見通しをどう変え、株価にどう波及するかが焦点です。"),
+    (r"\b(?:earnings|quarterly results|revenue|profit outlook|guidance)\b",
+     "決算関連では、各社の業績見通しが同業の株価にも波及するかが焦点です。"),
+    (r"\b(?:tech|chip|semiconductor|ai)\b",
+     "ハイテク株の値動きが、ほかのセクターにも広がるかが焦点です。"),
 )
 OPINION = re.compile(r"\b(?:jim cramer|top picks|analyst calls|stocks to buy|should you buy)\b", re.I)
-OTHER_ASSETS = re.compile(r"^(?:gold|silver|copper|oil|crude|bitcoin|crypto|ether)\b", re.I)
-EQUITIES = re.compile(r"\b(?:stocks?|shares?|equities|s&p\s*500|nasdaq|dow jones)\b", re.I)
 
 
-def get_headlines(now):
+def movement_phrase(verb):
+    if verb.startswith(("recover", "rebound", "recoup")):
+        return "持ち直しました"
+    if verb == "mixed":
+        return "まちまちでした"
+    if verb == "flat" or "changed" in verb:
+        return "ほぼ横ばいでした"
+    if verb.startswith(("fall", "fell", "drop", "declin", "slid", "sink", "sank", "slump", "tumble", "slip")) or "lower" in verb:
+        return "下落しました"
+    return "上昇しました"
+
+
+def parse_market_movement(title):
+    # Futures, forecasts, and global markets do not establish a U.S. cash equity move.
+    if OPINION.search(title) or re.search(
+        r"\b(?:futures|premarket|pre-market|stock futures|stocks to watch|stocks could|"
+        r"stocks may|stocks set to|global stocks|european stocks|asian stocks|"
+        r"china stocks|japanese stocks|indian stocks)\b", title, re.I
+    ):
+        return None
+    match = MARKET_MOVE.search(title)
+    if not match:
+        return None
+    subject = " ".join((match["index"] or match["broad"]).lower().split())
+    subject = MARKET_SUBJECTS.get(subject, "米国株")
+    direction = movement_phrase(match["move"].lower())
+    if subject != "米国株" and direction == "まちまちでした":
+        return None
+    return subject, direction
+
+
+def get_market_report(now):
     cutoff = now - dt.timedelta(hours=72)
     recent = now - dt.timedelta(hours=36)
     candidates = []
-    for priority, (publisher, url, query, hosts) in enumerate(NEWS_FEEDS):
+    for priority, (publisher, url, query) in enumerate(NEWS_FEEDS):
         try:
             response = requests.get(url, params=query, timeout=8)
             response.raise_for_status()
@@ -54,64 +114,39 @@ def get_headlines(now):
                 continue
             try:
                 timestamp = parsedate_to_datetime(item.findtext("pubDate", ""))
-                link = item.findtext("link", "").strip()
-                target = urlsplit(link)
             except (ValueError, OverflowError):
                 continue
-            if (timestamp.tzinfo is None or not cutoff <= timestamp <= now
-                    or target.scheme != "https" or target.netloc not in hosts):
+            if timestamp.tzinfo is None or not cutoff <= timestamp <= now:
                 continue
             title = " ".join(item.findtext("title", "").removesuffix(" - CNBC").split())
-            if not title or OPINION.search(title) or re.search(r"https?://|[@＠]", title, re.I):
-                continue
-            if OTHER_ASSETS.search(title) and not EQUITIES.search(title):
-                continue
-            for rank, (topic, pattern) in enumerate(TOPICS):
-                if re.search(pattern, title, re.I):
-                    candidates.append(
-                        (timestamp < recent, priority, rank, -timestamp.timestamp(), topic, publisher, title, link)
-                    )
-                    break
+            movement = parse_market_movement(title)
+            if movement:
+                has_context = TREASURY_MOVE.search(title) or any(
+                    re.search(pattern, title, re.I) for pattern, _ in TOPIC_COMMENTS
+                )
+                candidates.append((timestamp < recent, priority, not has_context,
+                                   -timestamp.timestamp(), timestamp, publisher, title, movement))
 
-    selected = {}
-    for _, _, _, _, topic, publisher, title, link in sorted(candidates):
-        if topic not in selected:
-            selected[topic] = (topic, publisher, title, link)
-        if len(selected) == 2:
-            break
-    return list(selected.values())
+    if not candidates:
+        return None
+    _, _, _, _, timestamp, publisher, title, movement = min(candidates)
+    return timestamp, publisher, title, movement
 
 
-def text_weight(value):
-    # X counts published links separately and weighs most CJK characters as two.
-    return sum(1 if ord(character) <= 0x10FF else 2 for character in value)
-
-
-def shorten(value, budget):
-    if text_weight(value) <= budget:
-        return value
-    prefix = ""
-    remaining = budget - text_weight("…")
-    for character in value:
-        remaining -= text_weight(character)
-        if remaining < 0:
-            break
-        prefix += character
-    if " " in prefix:
-        prefix = prefix.rsplit(" ", 1)[0]
-    return prefix.rstrip() + "…"
-
-
-def render(today, headlines):
-    heading = f"【米国株ニュース｜{today:%m/%d} JST】"
-    labels = [f"{topic}｜{publisher} " for topic, publisher, _, _ in headlines]
-    weight = text_weight(heading) + sum(text_weight(label) + 23 + 2 for label in labels)
-    title_budget = (280 - weight) // len(headlines)
-    news = [
-        f"{label}{shorten(title, title_budget)}\n{link}"
-        for label, (_, _, title, link) in zip(labels, headlines)
-    ]
-    return "\n".join([heading, *news])
+def render(today, report):
+    timestamp, publisher, title, (subject, direction) = report
+    market = f"{subject}は{direction}。"
+    treasury = TREASURY_MOVE.search(title)
+    if treasury:
+        yield_move = movement_phrase(treasury["move"].lower())
+        detail = f"米国債利回りは{yield_move}。金利に敏感なハイテク株の反応が次の焦点です。"
+    else:
+        detail = next(
+            (comment for pattern, comment in TOPIC_COMMENTS if re.search(pattern, title, re.I)),
+            "次は、この動きが他の主要指数やセクターにも広がるかに注目です。",
+        )
+    publication = timestamp.astimezone(NEW_YORK)
+    return f"【米国株｜{today:%m/%d} JST】\n{market}{detail}\n出典 {publisher}（米{publication:%m/%d}報道）"
 
 
 def save_state(state, branch):
@@ -150,11 +185,11 @@ def main():
     args = parser.parse_args()
     now = dt.datetime.now(dt.timezone.utc)
     today = now.astimezone(JST).date()
-    headlines = get_headlines(now)
-    if not headlines:
-        print("対象となる米国株ニュースが見つかりませんでした")
+    report = get_market_report(now)
+    if not report:
+        print("株価の動きを確認できる見出しが見つかりませんでした")
         return
-    content = render(today, headlines)
+    content = render(today, report)
     if args.publish:
         publish(content, today.isoformat(), os.environ["MARKET_POST_BRANCH"])
     else:
