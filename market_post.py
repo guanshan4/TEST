@@ -1,10 +1,14 @@
 import argparse
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import pandas_market_calendars as calendars
@@ -15,6 +19,26 @@ JST = ZoneInfo("Asia/Tokyo")
 NEW_YORK = ZoneInfo("America/New_York")
 SYMBOLS = ("SPY", "QQQ", "DIA")
 STATE = Path(".market-post-state.json")
+CNBC_SEARCH = {
+    "q": 'site:cnbc.com (stocks OR "stock market" OR "Wall Street" OR "S&P 500" OR "Federal Reserve") when:3d',
+    "hl": "en-US",
+    "gl": "US",
+    "ceid": "US:en",
+}
+NEWS_FEEDS = (
+    ("CNBC", "https://news.google.com/rss/search", CNBC_SEARCH, {"news.google.com"}),
+    ("WSJ", "https://feeds.a.dj.com/rss/RSSMarketsMain.xml", None, {"wsj.com", "www.wsj.com"}),
+)
+TOPICS = (
+    ("米株全体", r"\b(?:s&p\s*500|dow jones|nasdaq composite|stock market|wall street closes)\b"),
+    ("金利・FRB", r"\b(?:fomc|treasury yields?|rate cuts?|rate hikes?|interest rates?|(?:fed|federal reserve) (?:chair|minutes|meeting|decision|policy|officials))\b"),
+    ("米経済指標", r"\b(?:inflation|consumer prices|jobs report|payrolls|retail sales|gdp|pce|cpi)\b"),
+    ("企業決算", r"\b(?:earnings|quarterly results|revenue|profit outlook|guidance)\b"),
+    ("セクター・個別株", r"\b(?:stocks?|shares?|nasdaq|wall street|equities)\b"),
+)
+OPINION = re.compile(r"\b(?:jim cramer|top picks|analyst calls|stocks to buy|should you buy)\b", re.I)
+OTHER_ASSETS = re.compile(r"^(?:gold|silver|copper|oil|crude|bitcoin|crypto|ether)\b", re.I)
+EQUITIES = re.compile(r"\b(?:stocks?|shares?|equities|s&p\s*500|nasdaq|dow jones)\b", re.I)
 
 
 def market_dates(now):
@@ -65,21 +89,89 @@ def get_changes(previous, latest):
     return changes
 
 
-def render(now, day, latest, next_session, changes):
+def get_headlines(now, closed):
+    cutoff = now - dt.timedelta(hours=72 if closed else 36)
+    candidates = []
+    for priority, (publisher, url, query, hosts) in enumerate(NEWS_FEEDS):
+        try:
+            response = requests.get(url, params=query, timeout=8)
+            response.raise_for_status()
+            items = ET.fromstring(response.content).findall("./channel/item")
+        except (requests.RequestException, ET.ParseError):
+            print(f"{publisher}の見出しフィードを取得できませんでした", flush=True)
+            continue
+        for item in items:
+            if publisher == "CNBC" and item.findtext("source") != "CNBC":
+                continue
+            try:
+                timestamp = parsedate_to_datetime(item.findtext("pubDate", ""))
+                link = item.findtext("link", "").strip()
+                target = urlsplit(link)
+            except (ValueError, OverflowError):
+                continue
+            if (timestamp.tzinfo is None or not cutoff <= timestamp <= now
+                    or target.scheme != "https" or target.netloc not in hosts):
+                continue
+            title = " ".join(item.findtext("title", "").removesuffix(" - CNBC").split())
+            if not title or OPINION.search(title) or re.search(r"https?://|[@＠]", title, re.I):
+                continue
+            if OTHER_ASSETS.search(title) and not EQUITIES.search(title):
+                continue
+            for rank, (topic, pattern) in enumerate(TOPICS):
+                if re.search(pattern, title, re.I):
+                    candidates.append((priority, rank, -timestamp.timestamp(), topic, publisher, title, link))
+                    break
+
+    selected = {}
+    for _, _, _, topic, publisher, title, link in sorted(candidates):
+        if topic not in selected:
+            selected[topic] = (topic, publisher, title, link)
+        if len(selected) == 2:
+            break
+    return list(selected.values())
+
+
+def text_weight(value):
+    # X counts published links separately and weighs most CJK characters as two.
+    return sum(1 if ord(character) <= 0x10FF else 2 for character in value)
+
+
+def shorten(value, budget):
+    if text_weight(value) <= budget:
+        return value
+    prefix = ""
+    remaining = budget - text_weight("…")
+    for character in value:
+        remaining -= text_weight(character)
+        if remaining < 0:
+            break
+        prefix += character
+    if " " in prefix:
+        prefix = prefix.rsplit(" ", 1)[0]
+    return prefix.rstrip() + "…"
+
+
+def render(now, day, latest, next_session, changes, headlines):
     today = now.astimezone(JST).date()
     heading = f"【米国株｜{today:%m/%d} JST】"
-    returns = "  ".join(f"{symbol} {change:+.2f}%" for symbol, change in changes.items())
     if day != latest:
-        note = f"米{day:%m/%d}は休場。次回は米{next_session:%m/%d}。"
-    elif all(change > 0 for change in changes.values()):
-        note = "主要3ETFがそろって上昇。"
-    elif all(change < 0 for change in changes.values()):
-        note = "主要3ETFがそろって下落。"
-    else:
-        note = "主要3ETFの動きはまちまち。"
-        if all(change == 0 for change in changes.values()):
-            note = "主要3ETFはいずれも小数第2位で横ばい。"
-    return f"{heading} {note}\n米{latest:%m/%d}終値ベース {returns}\nETFの調整後騰落率｜Alpaca SIP"
+        heading += f" 休場・次回 米{next_session:%m/%d}"
+    returns = " ".join(f"{symbol} {change:+.2f}%" for symbol, change in changes.items())
+    closing = f"米{latest:%m/%d} ETF調整後騰落 {returns}（Alpaca）"
+    if not headlines:
+        return f"{heading}\n{closing}"
+
+    labels = [f"{topic}｜{publisher} " for topic, publisher, _, _ in headlines]
+    weight = text_weight(heading) + text_weight(closing)
+    weight += sum(text_weight(label) + 23 + 2 for label in labels) + 1
+    title_budget = (280 - weight) // len(headlines)
+    if title_budget < 24 and len(headlines) > 1:
+        return render(now, day, latest, next_session, changes, headlines[:1])
+    news = [
+        f"{label}{shorten(title, title_budget)}\n{link}"
+        for label, (_, _, title, link) in zip(labels, headlines)
+    ]
+    return "\n".join([heading, *news, closing])
 
 
 def save_state(state, branch):
@@ -119,7 +211,8 @@ def main():
     now = dt.datetime.now(dt.timezone.utc)
     today = now.astimezone(JST).date()
     day, previous, latest, next_session = market_dates(now)
-    content = render(now, day, latest, next_session, get_changes(previous, latest))
+    headlines = get_headlines(now, closed=day != latest)
+    content = render(now, day, latest, next_session, get_changes(previous, latest), headlines)
     if args.publish:
         publish(content, today.isoformat(), os.environ["MARKET_POST_BRANCH"])
     else:
